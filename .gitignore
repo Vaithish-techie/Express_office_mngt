@@ -4,6 +4,6 @@ node_modules
 
 #prisma
 /generated/prisma
-/agents
-/claude
-/windsurf
+.agents
+.claude
+.windsurf
