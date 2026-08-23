@@ -6,14 +6,84 @@
 generator client {
   provider = "prisma-client-js"
 }
-
+generator dbml {
+  provider = "prisma-dbml-generator"
+}
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
 }
+// ---------------------------------------------------------------------------
+// 1. PLATFORM LAYER (Billing, Plans, and Super-Admins)
+// These entities sit ABOVE the companies and manage the SaaS product itself.
+// ---------------------------------------------------------------------------
+
+model Plan {
+  id                        String   @id @default(uuid())
+  name                      String
+  maxBranches               Int?     // null = unlimited
+  maxUsers                  Int?
+  maxActiveProcessTemplates Int?
+  maxComplianceRules        Int?
+  auditLogRetentionDays     Int
+  allowsIntegrations        Boolean
+
+  subscriptions Subscription[]
+}
+
+model Subscription {
+  id               String             @id @default(uuid())
+  companyId        String
+  company          Company            @relation(fields: [companyId], references: [id])
+  planId           String
+  plan             Plan               @relation(fields: [planId], references: [id])
+  billingCycle     BillingCycle
+  status           SubscriptionStatus @default(Active)
+  currentPeriodEnd DateTime
+
+  @@index([companyId])
+  @@index([planId])
+}
+
+enum BillingCycle {
+  Monthly
+  Annual
+}
+
+enum SubscriptionStatus {
+  Active
+  PastDue
+  Cancelled
+}
+
+model PlatformAdminUser {
+  id           String   @id @default(uuid())
+  email        String   @unique
+  passwordHash String
+  fullName     String
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  supportAccesses PlatformSupportAccess[]
+}
+
+model PlatformSupportAccess {
+  id          String            @id @default(uuid())
+  adminUserId String
+  adminUser   PlatformAdminUser @relation(fields: [adminUserId], references: [id])
+  companyId   String
+  company     Company           @relation(fields: [companyId], references: [id])
+  reason      String
+  grantedAt   DateTime          @default(now())
+  expiresAt   DateTime
+  actionLog   Json              @default("[]") // Append-only JSON array of admin actions
+
+  @@index([adminUserId])
+  @@index([companyId])
+}
 
 // ---------------------------------------------------------------------------
-// 1. TENANT (Company) — every tenant-owned model below carries companyId
+// 2. TENANT (Company) — every tenant-owned model below carries companyId
 // ---------------------------------------------------------------------------
 
 model Company {
@@ -22,6 +92,11 @@ model Company {
   status    CompanyStatus @default(Active)
   createdAt DateTime      @default(now())
 
+  // Platform Relations
+  subscriptions      Subscription[]
+  supportAccesses    PlatformSupportAccess[]
+
+  // Tenant Relations
   users                User[]
   roleTemplates        RoleTemplate[]
   roles                Role[]
@@ -33,6 +108,9 @@ model Company {
   tasks                Task[]
   processInstances     ProcessInstance[]
   complianceViolations ComplianceViolation[]
+  complianceCategories ComplianceCategory[]
+  escalations          Escalation[]
+  complianceEvidence   ComplianceEvidence[]
 }
 
 enum CompanyStatus {
@@ -42,7 +120,7 @@ enum CompanyStatus {
 }
 
 // ---------------------------------------------------------------------------
-// 2. IDENTITY & ACCESS
+// 3. IDENTITY & ACCESS (Tenant Layer)
 // ---------------------------------------------------------------------------
 
 model User {
@@ -60,19 +138,24 @@ model User {
   updatedAt     DateTime  @updatedAt
   deactivatedAt DateTime?
 
-  roleAssignments    RoleAssignment[]      @relation("AssignmentUser")
-  grantedAssignments RoleAssignment[]      @relation("AssignmentGrantedBy")
-  permissionGrants   PermissionGrant[]     @relation("GrantRecipient")
-  grantedPermissions PermissionGrant[]     @relation("GrantIssuedBy")
-  comments           Comment[]
-  attachments        Attachment[]
-  auditLogs          AuditLog[]            @relation("PerformedBy")
-  createdTasks       Task[]                @relation("TaskCreatedBy")
-  assignedTasks      Task[]                @relation("TaskAssignedTo")
-  reportedViolations ComplianceViolation[] @relation("ViolationReportedBy")
-  resolvedViolations ComplianceViolation[] @relation("ViolationResolvedBy")
-  stepsAssigned      ProcessInstanceStep[] @relation("StepAssignedTo")
-  stepsActioned      ProcessInstanceStep[] @relation("StepActionedBy")
+  roleAssignments           RoleAssignment[]      @relation("AssignmentUser")
+  grantedAssignments        RoleAssignment[]      @relation("AssignmentGrantedBy")
+  permissionGrants          PermissionGrant[]     @relation("GrantRecipient")
+  grantedPermissions        PermissionGrant[]     @relation("GrantIssuedBy")
+  comments                  Comment[]
+  attachments               Attachment[]
+  auditLogs                 AuditLog[]            @relation("PerformedBy")
+  createdTasks              Task[]                @relation("TaskCreatedBy")
+  assignedTasks             Task[]                @relation("TaskAssignedTo")
+  reportedViolations        ComplianceViolation[] @relation("ViolationReportedBy")
+  resolvedViolations        ComplianceViolation[] @relation("ViolationResolvedBy")
+  stepsAssigned             ProcessInstanceStep[] @relation("StepAssignedTo")
+  stepsActioned             ProcessInstanceStep[] @relation("StepActionedBy")
+  escalationsReported       Escalation[]          @relation("EscalationReportedBy")
+  escalationsTargeted       Escalation[]          @relation("EscalationTargetManager")
+  evidenceSubmitted         ComplianceEvidence[]  @relation("EvidenceSubmittedBy")
+  evidenceReviewed          ComplianceEvidence[]  @relation("EvidenceReviewedBy")
+  ownedComplianceCategories ComplianceCategory[]  @relation("ComplianceCategoryOwner")
 
   @@unique([companyId, email])
   @@index([companyId])
@@ -83,7 +166,7 @@ model Permission {
   slug        String
   module      String
   description String
-  companyId   String? // null = platform-defined (seeded)
+  companyId   String? 
   company     Company? @relation(fields: [companyId], references: [id])
 
   roleTemplates    RoleTemplatePermission[]
@@ -91,13 +174,13 @@ model Permission {
   grants           PermissionGrant[]
   requiredForSteps ProcessTemplateStep[]
 
-  @@unique([companyId, slug]) // Postgres allows multiple NULL companyId rows, so platform slugs stay unique per company scope
+  @@unique([companyId, slug]) 
 }
 
 model RoleTemplate {
   id          String             @id @default(uuid())
   origin      RoleTemplateOrigin
-  companyId   String? // null for platform_predefined
+  companyId   String? 
   company     Company?           @relation(fields: [companyId], references: [id])
   label       String
   createdById String?
@@ -113,9 +196,9 @@ enum RoleTemplateOrigin {
 
 model RoleTemplatePermission {
   roleTemplateId String
-  roleTemplate   RoleTemplate @relation(fields: [roleTemplateId], references: [id])
+  roleTemplate   RoleTemplate @relation(fields: [roleTemplateId], references: [id], onDelete: Cascade)
   permissionId   String
-  permission     Permission   @relation(fields: [permissionId], references: [id])
+  permission     Permission   @relation(fields: [permissionId], references: [id], onDelete: Cascade)
 
   @@id([roleTemplateId, permissionId])
 }
@@ -137,35 +220,31 @@ model Role {
 
 model RolePermission {
   roleId       String
-  role         Role       @relation(fields: [roleId], references: [id])
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
   permissionId String
-  permission   Permission @relation(fields: [permissionId], references: [id])
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
 
   @@id([roleId, permissionId])
 }
 
 model RoleAssignment {
-  id            String    @id @default(uuid())
-  userId        String
-  user          User      @relation("AssignmentUser", fields: [userId], references: [id])
-  roleId        String
-  role          Role      @relation(fields: [roleId], references: [id])
-  scopeType     ScopeType
-  scopeId       String
-  grantedById   String
-  grantedByUser User      @relation("AssignmentGrantedBy", fields: [grantedById], references: [id])
-  grantedAt     DateTime  @default(now())
-  revokedAt     DateTime?
+  id          String    @id @default(uuid())
+  userId      String
+  user        User      @relation("AssignmentUser", fields: [userId], references: [id])
+  roleId      String
+  role        Role      @relation(fields: [roleId], references: [id])
+  scopeType   ScopeType
+  scopeId     String
+  grantedById String
+  grantedByUser User    @relation("AssignmentGrantedBy", fields: [grantedById], references: [id])
+  grantedAt   DateTime  @default(now())
+  revokedAt   DateTime?
 
   @@index([userId])
   @@index([roleId])
   @@index([scopeType, scopeId])
 }
 
-// Simplified permission override, per decisions doc ("permissions can be
-// increased to override"). MVP resolution: an active (non-expired, non-revoked)
-// grant here wins over the role-derived permission set for that permission slug.
-// Full revoke > grant > role > deny precedence is [DEFERRED].
 model PermissionGrant {
   id           String     @id @default(uuid())
   companyId    String
@@ -176,6 +255,7 @@ model PermissionGrant {
   permission   Permission @relation(fields: [permissionId], references: [id])
   scopeType    ScopeType
   scopeId      String
+  isGranted    Boolean    @default(true) 
   issuedById   String
   issuedByUser User       @relation("GrantIssuedBy", fields: [issuedById], references: [id])
   issuedAt     DateTime   @default(now())
@@ -194,7 +274,7 @@ enum ScopeType {
 }
 
 // ---------------------------------------------------------------------------
-// 3. ORG HIERARCHY
+// 4. ORG HIERARCHY
 // ---------------------------------------------------------------------------
 
 model Branch {
@@ -231,12 +311,13 @@ model Project {
 
   tasks            Task[]
   processInstances ProcessInstance[]
+  escalations      Escalation[]
 
   @@index([teamId])
 }
 
 // ---------------------------------------------------------------------------
-// 4. TASKS
+// 5. TASKS
 // ---------------------------------------------------------------------------
 
 model Task {
@@ -256,11 +337,15 @@ model Task {
   createdBy             User         @relation("TaskCreatedBy", fields: [createdById], references: [id])
   dueDate               DateTime?
   completedAt           DateTime?
+  estimatedHours        Decimal?     @db.Decimal(5, 2)
+  actualHours           Decimal?     @default(0) @db.Decimal(5, 2)
   createdAt             DateTime     @default(now())
   updatedAt             DateTime     @updatedAt
   deletedAt             DateTime?
 
-  subtasks Subtask[]
+  subtasks           Subtask[]
+  escalations        Escalation[]
+  complianceEvidence ComplianceEvidence[]
 
   @@index([companyId])
   @@index([projectId])
@@ -268,7 +353,7 @@ model Task {
 
 model Subtask {
   id           String     @id @default(uuid())
-  companyId    String // denormalized from parent Task — keeps subtasks directly, tenant-safely queryable
+  companyId    String 
   taskId       String
   task         Task       @relation(fields: [taskId], references: [id])
   title        String
@@ -302,17 +387,17 @@ enum TaskPriority {
 }
 
 // ---------------------------------------------------------------------------
-// 5. PROCESS MANAGEMENT — simplified: linear steps only, no loop-back/SLA
+// 6. PROCESS MANAGEMENT
 // ---------------------------------------------------------------------------
 
 model ProcessTemplate {
-  id          String  @id @default(uuid())
+  id          String   @id @default(uuid())
   companyId   String
-  company     Company @relation(fields: [companyId], references: [id])
+  company     Company  @relation(fields: [companyId], references: [id])
   name        String
   category    String?
-  version     Int     @default(1)
-  isActive    Boolean @default(true)
+  version     Int      @default(1)
+  isActive    Boolean  @default(true)
   createdById String
 
   steps     ProcessTemplateStep[]
@@ -323,14 +408,18 @@ model ProcessTemplate {
 }
 
 model ProcessTemplateStep {
-  id                   String          @id @default(uuid())
-  templateId           String
-  template             ProcessTemplate @relation(fields: [templateId], references: [id])
-  stepOrder            Int
-  name                 String
-  stepType             StepType
-  requiredPermissionId String
-  requiredPermission   Permission      @relation(fields: [requiredPermissionId], references: [id])
+  id                     String                @id @default(uuid())
+  templateId             String
+  template               ProcessTemplate       @relation(fields: [templateId], references: [id])
+  stepOrder              Int
+  name                   String
+  stepType               StepType
+  requiredPermissionId   String
+  requiredPermission     Permission            @relation(fields: [requiredPermissionId], references: [id])
+  escalationTimeoutHours Int?
+  onRejectGotoStepId     String?
+  onRejectGotoStep       ProcessTemplateStep?  @relation("StepLoopBack", fields: [onRejectGotoStepId], references: [id])
+  loopBackTargetFor      ProcessTemplateStep[] @relation("StepLoopBack")
 
   instanceSteps ProcessInstanceStep[]
 
@@ -402,18 +491,33 @@ enum StepStatus {
 }
 
 // ---------------------------------------------------------------------------
-// 6. COMPLIANCE
+// 7. COMPLIANCE
 // ---------------------------------------------------------------------------
 
-model ComplianceRule {
+model ComplianceCategory {
   id          String   @id @default(uuid())
-  companyId   String? // null = platform template (seeded)
+  companyId   String? 
   company     Company? @relation(fields: [companyId], references: [id])
+  name        String
+  description String?
+  ownerId     String? 
+  owner       User?    @relation("ComplianceCategoryOwner", fields: [ownerId], references: [id])
+
+  rules ComplianceRule[]
+
+  @@index([companyId])
+}
+
+model ComplianceRule {
+  id          String              @id @default(uuid())
+  companyId   String? 
+  company     Company?            @relation(fields: [companyId], references: [id])
   name        String
   description String
   severity    Severity
-  category    String?
-  isActive    Boolean  @default(true) // validation engine should only evaluate active rules
+  categoryId  String?
+  category    ComplianceCategory? @relation(fields: [categoryId], references: [id])
+  isActive    Boolean             @default(true) 
 
   sourceTemplateId String?
   sourceTemplate   ComplianceRule?  @relation("ClonedFrom", fields: [sourceTemplateId], references: [id])
@@ -423,6 +527,7 @@ model ComplianceRule {
   violations ComplianceViolation[]
 
   @@index([companyId])
+  @@index([categoryId])
 }
 
 enum Severity {
@@ -435,7 +540,7 @@ enum Severity {
 model ComplianceBinding {
   id        String         @id @default(uuid())
   ruleId    String
-  rule      ComplianceRule @relation(fields: [ruleId], references: [id])
+  rule      ComplianceRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
   scopeType ScopeType
   scopeId   String
 
@@ -462,6 +567,8 @@ model ComplianceViolation {
   resolutionRemarks String?
   dueDate           DateTime?
 
+  evidence ComplianceEvidence[]
+
   @@index([companyId])
   @@index([entityType, entityId])
   @@index([ruleId])
@@ -474,12 +581,71 @@ enum ViolationStatus {
   Ignored
 }
 
+model Escalation {
+  id              String           @id @default(uuid())
+  companyId       String
+  company         Company          @relation(fields: [companyId], references: [id])
+  taskId          String?
+  task            Task?            @relation(fields: [taskId], references: [id])
+  projectId       String?
+  project         Project?         @relation(fields: [projectId], references: [id])
+  reportedById    String
+  reportedBy      User             @relation("EscalationReportedBy", fields: [reportedById], references: [id])
+  targetManagerId String?
+  targetManager   User?            @relation("EscalationTargetManager", fields: [targetManagerId], references: [id])
+  title           String
+  description     String?
+  blockerType     String? 
+  priority        Severity         @default(High)
+  status          EscalationStatus @default(Open)
+  createdAt       DateTime         @default(now())
+  resolvedAt      DateTime?
+
+  @@index([companyId])
+  @@index([taskId])
+}
+
+enum EscalationStatus {
+  Open
+  Reviewed
+  Resolved
+  Closed
+}
+
+model ComplianceEvidence {
+  id           String              @id @default(uuid())
+  companyId    String
+  company      Company             @relation(fields: [companyId], references: [id])
+  userId       String
+  user         User                @relation("EvidenceSubmittedBy", fields: [userId], references: [id])
+  taskId       String?
+  task         Task?               @relation(fields: [taskId], references: [id])
+  violationId  String?
+  violation    ComplianceViolation? @relation(fields: [violationId], references: [id])
+  title        String
+  evidenceType String? 
+  fileUrl      String
+  notes        String?
+  status       EvidenceStatus      @default(Pending)
+  reviewedById String?
+  reviewedBy   User?               @relation("EvidenceReviewedBy", fields: [reviewedById], references: [id])
+  submittedAt  DateTime            @default(now())
+  reviewedAt   DateTime?
+
+  @@index([companyId])
+  @@index([taskId])
+  @@index([violationId])
+}
+
+enum EvidenceStatus {
+  Pending
+  Under_Review
+  Approved
+  Rejected
+}
+
 // ---------------------------------------------------------------------------
-// 7. CROSS-CUTTING: Comments, Attachments, Audit Log
-//    entityType/entityId = polymorphic pattern, no DB-level FK to the target
-//    entity — enforce "does this entity exist" in your Express route.
-//    companyId IS a real column here (not polymorphic) so tenant filtering
-//    never requires joining through the target entity.
+// 8. CROSS-CUTTING SERVICES
 // ---------------------------------------------------------------------------
 
 model Comment {
@@ -525,6 +691,8 @@ model AuditLog {
   performedBy        User?       @relation("PerformedBy", fields: [performedById], references: [id])
   performedAt        DateTime    @default(now())
   usedPermissionSlug String?
+  ipAddress          String?
+  userAgent          String?
   oldValue           Json?
   newValue           Json?
 

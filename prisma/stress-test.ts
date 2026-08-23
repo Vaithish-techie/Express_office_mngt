@@ -1,189 +1,190 @@
-// prisma/stress-test.ts
-//
-// Run with: npx tsx prisma/stress-test.ts
-//
-// This is NOT a load-testing tool (that comes later, once Express routes
-// exist). This is a "does my schema actually enforce what I think it
-// enforces" test — it deliberately tries to break rules and checks the
-// database says no in the right places.
+import {
+  PrismaClient,
+  CompanyStatus,
+  ScopeType,
+  Severity,
+  TaskStatus,
+} from "@prisma/client";
 
-import { PrismaClient } from "@prisma/client";
 const prisma = new PrismaClient();
 
-let passed = 0;
-let failed = 0;
-
-async function check(
-  name: string,
-  expectFailure: boolean,
-  run: () => Promise<any>,
-) {
+async function runTest(name: string, testFn: () => Promise<void>) {
   try {
-    await run();
-    if (expectFailure) {
-      console.log(
-        `❌ FAIL — "${name}" should have been rejected by the DB, but it succeeded.`,
-      );
-      failed++;
-    } else {
-      console.log(`✅ PASS — "${name}"`);
-      passed++;
-    }
+    await testFn();
+    console.log(`✅ [PASS] ${name}`);
   } catch (e: any) {
-    if (expectFailure) {
-      console.log(
-        `✅ PASS — "${name}" correctly rejected (${e.code ?? e.name}: ${e.message.split("\n")[0]})`,
-      );
-      passed++;
-    } else {
-      console.log(
-        `❌ FAIL — "${name}" should have succeeded, but threw: ${e.message.split("\n")[0]}`,
-      );
-      failed++;
-    }
+    console.error(`❌ [FAIL] ${name}\n   Error: ${e.message}`);
   }
 }
 
 async function main() {
-  const company = await prisma.company.findFirst();
-  if (!company)
-    throw new Error(
-      "Run your seed script first — no company found in the database at all.",
-    );
+  console.log("🧪 Starting Schema Stress Tests...\n");
 
-  const project = await prisma.project.findFirst({
-    where: { team: { branch: { companyId: company.id } } },
+  // --- SETUP: Create Isolated Tenants ---
+  const companyA = await prisma.company.create({
+    data: { legalName: "Alpha Corp", status: CompanyStatus.Active },
   });
-  const owner = await prisma.user.findFirst({
-    where: { companyId: company.id },
+  const companyB = await prisma.company.create({
+    data: { legalName: "Beta LLC", status: CompanyStatus.Active },
   });
-  const rule = await prisma.complianceRule.findFirst({
-    where: { companyId: company.id },
-  });
-  if (!project || !owner || !rule) {
-    throw new Error(
-      `Found company "${company.legalName}" but it's missing a Project, User, or ComplianceRule — ` +
-        `check your seed script created all of these under the same company.`,
-    );
-  }
-  console.log(`Running stress test against company: "${company.legalName}"\n`);
 
-  console.log("\n--- 1. VOLUME TEST: bulk insert, timed ---");
-  const start = Date.now();
-  const bulkTasks = Array.from({ length: 300 }, (_, i) => ({
-    companyId: company.id,
-    projectId: project.id,
-    title: `Stress task #${i}`,
-    createdById: owner.id,
-    status: "Draft" as const,
-  }));
-  await prisma.task.createMany({ data: bulkTasks });
-  const ms = Date.now() - start;
-  console.log(
-    `✅ Inserted 300 tasks in ${ms}ms (${(ms / 300).toFixed(1)}ms/row average)`,
-  );
-
-  console.log("\n--- 2. UNIQUE CONSTRAINT TESTS ---");
-  await check("duplicate email in SAME company should fail", true, () =>
-    prisma.user.create({
+  // -------------------------------------------------------------------------
+  // TEST 1: Multi-Tenant Uniqueness (@@unique([companyId, email]))
+  // -------------------------------------------------------------------------
+  await runTest("Multi-Tenant Email Isolation", async () => {
+    // 1. Create user in Company A
+    await prisma.user.create({
       data: {
-        companyId: company.id,
-        fullName: "Dup",
-        email: owner.email,
-        passwordHash: "x",
+        companyId: companyA.id,
+        fullName: "Test User",
+        email: "test@example.com",
+        passwordHash: "hash",
       },
-    }),
-  );
+    });
 
-  const otherCompany = await prisma.company.create({
-    data: { legalName: "Stress Test Co #2" },
-  });
-  await check("same email in DIFFERENT company should succeed", false, () =>
-    prisma.user.create({
+    // 2. Expect FAILURE: Try creating same email in Company A
+    let failedAsExpected = false;
+    try {
+      await prisma.user.create({
+        data: {
+          companyId: companyA.id,
+          fullName: "Clone User",
+          email: "test@example.com",
+          passwordHash: "hash",
+        },
+      });
+    } catch (err) {
+      failedAsExpected = true;
+    }
+    if (!failedAsExpected)
+      throw new Error("Schema allowed duplicate emails in the SAME company.");
+
+    // 3. Expect SUCCESS: Try creating same email in Company B
+    await prisma.user.create({
       data: {
-        companyId: otherCompany.id,
-        fullName: "Different Co User",
-        email: owner.email,
-        passwordHash: "x",
+        companyId: companyB.id,
+        fullName: "Other User",
+        email: "test@example.com",
+        passwordHash: "hash",
       },
-    }),
-  );
+    });
+  });
 
-  await check(
-    "duplicate ComplianceBinding (same rule+scope) should fail",
-    true,
+  // -------------------------------------------------------------------------
+  // TEST 2: Soft Delete Visibility
+  // -------------------------------------------------------------------------
+  await runTest("Soft Delete Behavior", async () => {
+    const adminA = await prisma.user.findFirst({
+      where: { companyId: companyA.id },
+    });
+
+    // Create a task
+    const task = await prisma.task.create({
+      data: {
+        companyId: companyA.id,
+        title: "Soft Delete Me",
+        createdById: adminA!.id,
+      },
+    });
+
+    // "Soft Delete" it
+    await prisma.task.update({
+      where: { id: task.id },
+      data: { deletedAt: new Date() },
+    });
+
+    // Verify it STILL exists if we don't filter
+    const rawCount = await prisma.task.count({
+      where: { companyId: companyA.id },
+    });
+    if (rawCount !== 1)
+      throw new Error("Prisma deleted the row from the database!");
+
+    // Verify it is hidden if we DO filter
+    const activeCount = await prisma.task.count({
+      where: { companyId: companyA.id, deletedAt: null },
+    });
+    if (activeCount !== 0) throw new Error("Soft delete filter failed.");
+  });
+
+  // -------------------------------------------------------------------------
+  // TEST 3: Polymorphic Dangling Data (The Express Layer Warning)
+  // -------------------------------------------------------------------------
+  await runTest(
+    "Polymorphic Dangling Data (Requires Express Transaction)",
     async () => {
-      await prisma.complianceBinding.create({
-        data: { ruleId: rule.id, scopeType: "Project", scopeId: project.id },
+      const adminA = await prisma.user.findFirst({
+        where: { companyId: companyA.id },
       });
-      await prisma.complianceBinding.create({
-        data: { ruleId: rule.id, scopeType: "Project", scopeId: project.id },
+
+      const task = await prisma.task.create({
+        data: {
+          companyId: companyA.id,
+          title: "Dangling Task",
+          createdById: adminA!.id,
+        },
       });
+
+      const comment = await prisma.comment.create({
+        data: {
+          companyId: companyA.id,
+          entityType: "Task",
+          entityId: task.id,
+          userId: adminA!.id,
+          commentText: "Hello",
+        },
+      });
+
+      // HARD DELETE the task
+      await prisma.task.delete({ where: { id: task.id } });
+
+      // Try to find the comment. It SHOULD still exist, proving that Express must handle cleanup.
+      const danglingComment = await prisma.comment.findUnique({
+        where: { id: comment.id },
+      });
+      if (!danglingComment) {
+        throw new Error(
+          "Comment was automatically deleted? (This means you used DB FKs instead of polymorphic fields!)",
+        );
+      }
     },
   );
 
-  console.log("\n--- 3. FOREIGN KEY TESTS ---");
-  await check(
-    "creating a Task with a companyId that doesn't exist should fail",
-    true,
-    () =>
-      prisma.task.create({
-        data: {
-          companyId: "not-a-real-company-id",
-          title: "Ghost task",
-          createdById: owner.id,
-        },
-      }),
-  );
+  // -------------------------------------------------------------------------
+  // TEST 4: Database Cascades (ComplianceRule -> Binding)
+  // -------------------------------------------------------------------------
+  await runTest("Database Foreign Key Cascades", async () => {
+    const rule = await prisma.complianceRule.create({
+      data: {
+        companyId: companyA.id,
+        name: "SLA Rule",
+        description: "desc",
+        severity: Severity.High,
+      },
+    });
 
-  console.log(
-    "\n--- 4. DELETE / CASCADE BEHAVIOR (informational — tells you current behavior, not pass/fail) ---",
-  );
-  try {
-    await prisma.company.delete({ where: { id: otherCompany.id } });
-    console.log(
-      "ℹ️  Deleting a Company with related Users SUCCEEDED — cascade delete is happening. Confirm that's what you want.",
-    );
-  } catch (e: any) {
-    console.log(
-      `ℹ️  Deleting a Company with related Users was BLOCKED (${e.code}) — Prisma defaults to Restrict. You must delete/reassign children first, or add onDelete: Cascade explicitly if you want auto-delete.`,
-    );
-  }
+    await prisma.complianceBinding.create({
+      data: {
+        ruleId: rule.id,
+        scopeType: ScopeType.Company,
+        scopeId: companyA.id,
+      },
+    });
 
-  console.log("\n--- 5. CONCURRENCY TEST: 20 simultaneous writes ---");
-  const concurrentStart = Date.now();
-  const results = await Promise.allSettled(
-    Array.from({ length: 20 }, (_, i) =>
-      prisma.comment.create({
-        data: {
-          companyId: company.id,
-          entityType: "Task",
-          entityId: bulkTasks[0].title,
-          userId: owner.id,
-          commentText: `Concurrent comment ${i}`,
-        },
-      }),
-    ),
-  );
-  const succeeded = results.filter((r) => r.status === "fulfilled").length;
-  console.log(
-    `✅ ${succeeded}/20 concurrent writes succeeded in ${Date.now() - concurrentStart}ms (all should succeed — comments have no unique constraint against each other)`,
-  );
+    // Delete the rule
+    await prisma.complianceRule.delete({ where: { id: rule.id } });
 
-  console.log("\n--- CLEANUP ---");
-  await prisma.task.deleteMany({
-    where: { title: { startsWith: "Stress task #" } },
+    // The binding should be automatically wiped by the DB (onDelete: Cascade)
+    const bindingCount = await prisma.complianceBinding.count({
+      where: { ruleId: rule.id },
+    });
+    if (bindingCount > 0)
+      throw new Error("Cascade delete failed. Binding still exists.");
   });
-  await prisma.comment.deleteMany({
-    where: { commentText: { startsWith: "Concurrent comment" } },
-  });
-  console.log("Removed stress-test rows, kept your real seed data intact.");
 
-  console.log(
-    `\n==================== ${passed} passed, ${failed} failed ====================\n`,
-  );
+  console.log("\n🏁 Stress tests completed.");
 }
 
 main()
-  .catch((e) => console.error("Stress test crashed:", e))
-  .finally(() => prisma.$disconnect());
+  .catch((e) => console.error(e))
+  .finally(async () => await prisma.$disconnect());

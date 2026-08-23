@@ -9,6 +9,12 @@ connectDB();
 const app = express();
 const prisma = new PrismaClient();
 const PORT = 5001;
+app.get("/company", async (_, res) => {
+  const comp = await prisma.company.findFirst({
+    where: { legalName: "Acme Corporation" },
+  });
+  res.json(comp);
+});
 app.listen(PORT, () => {
   console.log(`Server running in PORT ${PORT}`);
 });
